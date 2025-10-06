@@ -1,5 +1,6 @@
 import inspect
 import sys
+import time
 from contextlib import AsyncExitStack, contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -57,6 +58,7 @@ from fastapi.logger import logger
 from fastapi.security.base import SecurityBase
 from fastapi.security.oauth2 import OAuth2, SecurityScopes
 from fastapi.security.open_id_connect_url import OpenIdConnect
+from fastapi.dependencies.performance_cache import get_performance_cache
 from fastapi.utils import create_model_field, get_path_param_names
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
@@ -638,14 +640,37 @@ async def solve_dependencies(
             continue
         if sub_dependant.use_cache and sub_dependant.cache_key in dependency_cache:
             solved = dependency_cache[sub_dependant.cache_key]
-        elif is_gen_callable(call) or is_async_gen_callable(call):
-            solved = await solve_generator(
-                call=call, stack=async_exit_stack, sub_values=solved_result.values
-            )
-        elif is_coroutine_callable(call):
-            solved = await call(**solved_result.values)
         else:
-            solved = await run_in_threadpool(call, **solved_result.values)
+            # 🚀 PERFORMANCE OPTIMIZATION: Check advanced cache first
+            perf_cache = get_performance_cache()
+            cache_hit, cached_result = perf_cache.get_cached_result(
+                call, tuple(solved_result.values.keys()), solved_result.values
+            )
+            
+            if cache_hit:
+                solved = cached_result
+            elif is_gen_callable(call) or is_async_gen_callable(call):
+                solved = await solve_generator(
+                    call=call, stack=async_exit_stack, sub_values=solved_result.values
+                )
+            elif is_coroutine_callable(call):
+                start_time = time.time()
+                solved = await call(**solved_result.values)
+                execution_time = time.time() - start_time
+                # Store in performance cache
+                perf_cache.store_result(
+                    call, tuple(solved_result.values.keys()), solved_result.values, 
+                    solved, execution_time
+                )
+            else:
+                start_time = time.time()
+                solved = await run_in_threadpool(call, **solved_result.values)
+                execution_time = time.time() - start_time
+                # Store in performance cache
+                perf_cache.store_result(
+                    call, tuple(solved_result.values.keys()), solved_result.values, 
+                    solved, execution_time
+                )
         if sub_dependant.name is not None:
             values[sub_dependant.name] = solved
         if sub_dependant.cache_key not in dependency_cache:
